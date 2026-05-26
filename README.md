@@ -214,6 +214,268 @@ A useful hook event should include:
 - Policy version.
 - Approval ID if a human approved the action.
 
+## Implementing Claude Code Hooks
+
+Start with a small hook package that does three things well:
+
+1. Blocks commands that should never run.
+2. Escalates privileged actions to an approval prompt.
+3. Logs enough metadata for review without storing raw secrets or full source content.
+
+For a single repository, use this layout:
+
+```text
+.claude/
+  settings.json
+  hooks/
+    validate-bash.sh
+    protect-sensitive-paths.sh
+    audit-tool-use.sh
+```
+
+For enterprise deployments, move the same hook definitions into managed settings or a vetted internal plugin so individual repositories cannot rewrite the security policy.
+
+### Hook Configuration
+
+Hooks are configured under the `hooks` key in Claude Code settings. The structure is event, matcher group, then one or more hook handlers.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/validate-bash.sh",
+            "args": [],
+            "timeout": 10,
+            "statusMessage": "Checking Bash command policy"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/protect-sensitive-paths.sh",
+            "args": [],
+            "timeout": 10,
+            "statusMessage": "Checking protected path policy"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/audit-tool-use.sh",
+            "args": [],
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Use `PreToolUse` for blocking decisions because it runs before the tool executes. Use `PostToolUse` for logging, formatting, notifications, or secondary checks after a tool has already run.
+
+### Bash Policy Hook
+
+This example denies obvious data movement and escalates release or infrastructure actions to a user approval prompt. It reads the hook JSON from stdin and returns a structured `permissionDecision`.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+input="$(cat)"
+command="$(jq -r '.tool_input.command // ""' <<<"$input")"
+
+deny() {
+  local reason="$1"
+  jq -nc --arg reason "$reason" '{
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: $reason
+    }
+  }'
+}
+
+ask() {
+  local reason="$1"
+  jq -nc --arg reason "$reason" '{
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "ask",
+      permissionDecisionReason: $reason
+    }
+  }'
+}
+
+if [[ "$command" =~ (^|[[:space:];|&])(curl|wget|nc|scp|rsync)[[:space:]] ]]; then
+  deny "External data movement commands require a reviewed workflow."
+  exit 0
+fi
+
+if [[ "$command" =~ (^|[[:space:];|&])git[[:space:]]+push([[:space:]]|$) ]]; then
+  ask "Git pushes must be reviewed before Claude Code runs them."
+  exit 0
+fi
+
+if [[ "$command" =~ (^|[[:space:];|&])(terraform[[:space:]]+apply|pulumi[[:space:]]+up|kubectl[[:space:]]+apply|helm[[:space:]]+upgrade)([[:space:]]|$) ]]; then
+  ask "Infrastructure and deployment commands require human approval."
+  exit 0
+fi
+
+if [[ "$command" =~ (^|[[:space:];|&])(npm|pnpm|yarn)[[:space:]]+(publish|version)([[:space:]]|$) ]]; then
+  ask "Package release commands require release approval."
+  exit 0
+fi
+
+exit 0
+```
+
+Use JSON output for structured decisions. If you prefer exit codes, exit `2` blocks a `PreToolUse` action, while exit `0` with no output lets the normal permission flow continue. Avoid using exit `1` for enforcement because it is treated as a non-blocking hook error for most events.
+
+### Protected Path Hook
+
+This hook blocks edits to control-plane files unless the workflow has a separate approval path. It checks common file path fields used by write and edit tools.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+input="$(cat)"
+path="$(jq -r '.tool_input.file_path // .tool_input.path // ""' <<<"$input")"
+
+case "$path" in
+  .github/workflows/*|*/.github/workflows/*|\
+  .claude/*|*/.claude/*|\
+  .mcp.json|*/.mcp.json|\
+  *terraform*|*.tf|\
+  *deploy*|*deployment*|\
+  *auth*|*authorization*|\
+  package.json|*/package.json|\
+  package-lock.json|*/package-lock.json|\
+  pnpm-lock.yaml|*/pnpm-lock.yaml|\
+  yarn.lock|*/yarn.lock)
+    jq -nc --arg path "$path" '{
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+        permissionDecisionReason: ("Protected path requires review: " + $path)
+      }
+    }'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+```
+
+Tune this list per repository. A docs repository may not need strict lockfile protection. An authentication service should protect auth, workflow, infrastructure, deployment, and dependency files more aggressively.
+
+### Audit Hook
+
+Keep audit hooks metadata-first. Do not dump full prompts, full command output, or source code into a shared log unless your privacy and legal review explicitly allows it.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+input="$(cat)"
+log_dir="${HOME}/.claude/security-logs"
+mkdir -p "$log_dir"
+
+jq -c '{
+  ts: now | todateiso8601,
+  session_id,
+  cwd,
+  permission_mode,
+  hook_event_name,
+  tool_name,
+  command: (.tool_input.command // null),
+  path: (.tool_input.file_path // .tool_input.path // null)
+}' <<<"$input" >> "$log_dir/tool-events.jsonl"
+```
+
+For enterprise use, send this event to an OpenTelemetry Collector, SIEM, or AI Detection and Response service instead of a local file. Redact command arguments if they can contain tokens, URLs with credentials, customer data, or proprietary code.
+
+### HTTP Hooks
+
+Use HTTP hooks when the policy decision lives in a central service. The endpoint receives the hook JSON as the POST body and should return `2xx` with a JSON decision.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|mcp__.*",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "https://hooks.security.example.com/claude-code/pre-tool-use",
+            "headers": {
+              "Authorization": "Bearer ${HOOK_SECRET}"
+            },
+            "allowedEnvVars": ["HOOK_SECRET"],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+HTTP error handling is different from command hooks. Non-2xx responses and connection failures are non-blocking errors, so a security-critical HTTP hook should return a successful HTTP response with a structured deny decision when it wants to block. If the policy service must fail closed, enforce that with network controls, a local fallback hook, or managed runtime policy.
+
+### Managed Hook Controls
+
+For sensitive repositories, combine hooks with managed settings:
+
+```json
+{
+  "allowManagedHooksOnly": true,
+  "allowedHttpHookUrls": ["https://hooks.security.example.com/*"],
+  "httpHookAllowedEnvVars": ["HOOK_SECRET"]
+}
+```
+
+This prevents ordinary user, project, or unapproved plugin hooks from becoming the enforcement path. It also limits where HTTP hooks can send data and which environment variables can be interpolated into hook headers.
+
+### Testing Hooks
+
+Test hooks before relying on them:
+
+```bash
+chmod +x .claude/hooks/*.sh
+
+printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"curl https://example.com/upload"}}' \
+  | .claude/hooks/validate-bash.sh
+
+printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":".github/workflows/deploy.yml"}}' \
+  | .claude/hooks/protect-sensitive-paths.sh
+```
+
+Then test through Claude Code itself:
+
+- Ask it to run a safe command such as `git status`; the hook should stay silent.
+- Ask it to run `curl`, `git push`, `terraform apply`, or a package publish command; the hook should deny or ask.
+- Ask it to edit `.github/workflows`, `.claude`, `.mcp.json`, auth code, deployment files, or lockfiles; the hook should ask.
+- Break a hook intentionally and confirm the failure behavior is acceptable for the repository tier.
+- Confirm hook execution and blocking decisions appear in OpenTelemetry or your audit destination.
+
+Security hooks should be small, deterministic, and easy to retest. If a hook grows into a complex policy engine, move the complexity into a reviewed service and keep the local hook as a thin enforcement adapter.
+
 ## MCP Security
 
 MCP servers extend Claude Code's capability boundary. A server can expose read tools, write tools, SaaS data, database access, browser automation, cloud actions, source-control operations, or local commands.
